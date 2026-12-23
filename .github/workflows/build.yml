@@ -1,0 +1,102 @@
+# 每次推送都編譯並測試。main 上的版本若還沒發佈，就建立或更新 release 草稿，由人手動按下發佈。
+# 出新版：改 src/Program.cs 和 setup/Setup.cs 的版本號、改寫 RELEASE_NOTES.md，然後推送到 main。
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check version
+        id: version
+        shell: pwsh
+        run: |
+          $v = foreach ($f in 'src/Program.cs', 'setup/Setup.cs') {
+            if ((Get-Content $f -Raw) -notmatch 'AssemblyVersion\("(\d+\.\d+\.\d+)\.\d+"\)') { throw "no version in $f" }
+            $Matches[1]
+          }
+          if ($v[0] -ne $v[1]) { throw "version mismatch: $v" }
+          "version=$($v[0])" >> $env:GITHUB_OUTPUT
+
+      - name: Build
+        shell: cmd
+        run: .\build.cmd
+
+      - name: Test
+        shell: pwsh
+        run: |
+          [Console]::OutputEncoding = [Text.Encoding]::UTF8
+          & .\tests\run.cmd "$env:RUNNER_TEMP\t" 2>&1 | Tee-Object -Variable out
+          $code = $LASTEXITCODE
+          $out | Where-Object { "$_" -match 'FAIL|Exception| error ' } | ForEach-Object { "::error::$_" }
+          exit $code
+
+      - name: Test installer
+        shell: pwsh
+        run: |
+          $dir = "$env:RUNNER_TEMP\setup"
+          foreach ($mode in '/quiet', '/quiet /uninstall') {
+            $p = Start-Process .\Notepad--Setup.exe -ArgumentList "$mode /test `"$dir`"" -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "$mode exited with $($p.ExitCode)" }
+            $there = Test-Path "$dir\app\Notepad--.exe"
+            if ($there -ne ($mode -eq '/quiet')) { throw "$mode left the wrong files" }
+          }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Notepad--
+          path: |
+            Notepad--.exe
+            Notepad--Setup.exe
+          if-no-files-found: error
+
+  draft:
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: Notepad--
+          path: out
+
+      - name: Create or update draft release
+        run: |
+          state=$(gh release list --limit 100 --json tagName,isDraft --jq ".[] | select(.tagName == \"$TAG\") | .isDraft")
+          if [ "$state" = "false" ]; then
+            echo "::notice::$TAG is already published; left unchanged"
+            exit 0
+          fi
+          cd out
+          { cat ../RELEASE_NOTES.md; printf '\n## SHA-256\n\n```\n'; sha256sum ./*.exe | sed 's# [ *]\./#  #'; echo '```'; } > ../notes.md
+          if [ -z "$state" ]; then
+            gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Notepad-- ${TAG#v}" --notes-file ../notes.md ./*.exe
+          else
+            gh release edit "$TAG" --draft --target "$GITHUB_SHA" --notes-file ../notes.md
+            gh release upload "$TAG" --clobber ./*.exe
+          fi
+          echo "::notice::draft $TAG ready: $(gh release view "$TAG" --json isDraft,assets --jq '"draft=\(.isDraft) " + ([.assets[] | "\(.name) \(.size)"] | join(", "))')"

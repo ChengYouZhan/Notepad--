@@ -72,6 +72,8 @@ Windows 的記事本整天在更新，所以有了這個：一個單檔執行程
 .\tests\run.cmd
 ```
 
+推送到 GitHub 時會自動編譯和測試。要出新版，先改 `src/Program.cs` 和 `setup/Setup.cs` 的版本號，再改寫 `RELEASE_NOTES.md` 並推送到 `main`；GitHub Actions 會準備好 release 草稿，由你手動發佈。
+
 | 資料夾 | 內容 |
 | --- | --- |
 | `src` | 主程式 |
